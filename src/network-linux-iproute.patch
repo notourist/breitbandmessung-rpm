@@ -1,0 +1,80 @@
+--- a/lib/linux.js
++++ b/lib/linux.js
+@@ -3,6 +3,7 @@
+ var os    = require('os');
+ var exec  = require('child_process').exec;
+ var async = require('async');
++var fs    = require('fs');
+     
+ function trim_exec(cmd, cb)
+ {
+@@ -19,28 +20,27 @@
+     });
+ }
+ 
++// Use iproute2 instead of net-tools' netstat (missing on many distributions).
++// Returns the same shape as the netstat parser did:
++// [destination, gateway, interface], IPv4 routes first.
+ exports.get_network_interfaces_list_active = function(cb)
+ {
+-    var cmd = "netstat -46 -rn | grep UG";
++    var cmd = "ip -4 route show default; ip -6 route show default";
+     exec(cmd, function(err, stdout)
+     {
+-        if (err)
++        var list = [];
++        (stdout || '').toString().split('\n').forEach(function(line)
+         {
+-            return cb(err);
+-        }
+-        
+-        var list = stdout.toString().trim();
+-        if (list.length === 0)
+-        {
+-            return cb(new Error('No active network interface found.'));
+-        }
+-        list = list.split('\n');
++            var m = line.match(/^default\s+via\s+(\S+)\s+dev\s+(\S+)/);
++            if (m)
++            {
++                list.push(['default', m[1], m[2]]);
++            }
++        });
+ 
+-        for (var index in list)
++        if (list.length === 0)
+         {
+-            list[index] = list[index].replace(/\s+/g, ' ');
+-            list[index] = list[index].replace(/%/g, ' ');
+-            list[index] = list[index].split(' ');
++            return cb(err || new Error('No active network interface found.'));
+         }
+ 
+         cb(null, list);
+@@ -58,10 +58,12 @@
+     trim_exec("ip r | grep " + nic_name + " | grep default | cut -d ' ' -f 3", cb);
+ };
+ 
++// Read the netmask from Node instead of net-tools' ifconfig.
+ exports.netmask_for = function(nic_name, cb)
+ {
+-    var cmd = "ifconfig " + nic_name + " 2> /dev/null | egrep 'netmask|Mask:' | awk '{print $4}'";
+-    trim_exec(cmd, cb);
++    var addrs = os.networkInterfaces()[nic_name] || [];
++    var v4 = addrs.filter(function(a) { return a.family === 'IPv4' || a.family === 4; })[0];
++    cb(null, v4 ? v4.netmask : undefined);
+ };
+ 
+ exports.interface_type_for = function(nic_name, cb)
+@@ -186,7 +188,10 @@
+     }
+ 
+     for (var key in nics) {
+-        if (key !== 'lo0' && key !== 'lo' && !key.match(/^tun/))
++        // Only count physical network cards: skip virtual interfaces such as
++        // Docker/libvirt bridges, veth pairs, VPN tunnels (no backing device).
++        if (key !== 'lo0' && key !== 'lo' && !key.match(/^tun/) &&
++            fs.existsSync('/sys/class/net/' + key + '/device'))
+         {
+             count++;
+             var obj = { name: key };

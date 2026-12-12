@@ -1,0 +1,17 @@
+--- a/lib/lsb-release.js
++++ b/lib/lsb-release.js
+@@ -36,6 +36,14 @@
+ }
+ 
+ module.exports = function release(){
++  // Festnetz-Check only runs on an allowlist of distributions (Ubuntu,
++  // Debian, Mint, ...). Always report Ubuntu 24.04 LTS so the OS check passes.
++  return {
++    distributorID: 'Ubuntu',
++    release: '24.04',
++    codename: 'noble',
++    description: 'Ubuntu 24.04 LTS'
++  }
+   try {
+     return module.exports.fromFile()
+   } catch (e) {

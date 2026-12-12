@@ -1,0 +1,174 @@
+#!/bin/bash
+# Download the official Festnetz-Check (Breitbandmessung) .deb, patch its OS
+# check to accept this system as Ubuntu 24.04 and install it to /opt.
+#
+#   breitbandmessung-update            install or update the app
+#   breitbandmessung-update --remove   uninstall the app
+#
+# Part of the breitbandmessung-installer package. The .deb itself is never
+# shipped; it is downloaded from the vendor at install time.
+set -euo pipefail
+
+DEB_URL="https://download.breitbandmessung.de/bbm/Festnetz-Check-linux.deb"
+APP_DIR=/opt/Festnetz-Check
+SHARE_DIR="${BBM_SHARE_DIR:-/usr/share/breitbandmessung-installer}"
+STATE_DIR=/var/lib/breitbandmessung-installer
+FILE_LIST="$STATE_DIR/files"
+APPARMOR_PROFILE=/etc/apparmor.d/breitbandmessung
+
+log() { echo "breitbandmessung: $*"; }
+die() { echo "breitbandmessung: error: $*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "must be run as root"
+
+not_in_chroot() { ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; }; }
+
+refresh_desktop_caches() {
+    if hash update-desktop-database 2>/dev/null; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if hash gtk-update-icon-cache 2>/dev/null; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+    fi
+}
+
+remove_app() {
+    # Remove the alternative while its target still exists (avoids the
+    # "alternative ... doesn't exist" / "dangling" warnings).
+    if hash update-alternatives 2>/dev/null; then
+        update-alternatives --remove breitbandmessung "$APP_DIR/breitbandmessung" >/dev/null 2>&1 || true
+    fi
+    # Fallback symlink (systems without update-alternatives).
+    if [ "$(readlink /usr/bin/breitbandmessung 2>/dev/null)" = "$APP_DIR/breitbandmessung" ]; then
+        rm -f /usr/bin/breitbandmessung
+    fi
+
+    if [ -f "$APPARMOR_PROFILE" ]; then
+        if apparmor_status --enabled >/dev/null 2>&1 && not_in_chroot && hash apparmor_parser 2>/dev/null; then
+            apparmor_parser --remove "$APPARMOR_PROFILE" >/dev/null 2>&1 || true
+        fi
+        rm -f "$APPARMOR_PROFILE"
+    fi
+
+    if [ -f "$FILE_LIST" ]; then
+        while IFS= read -r f; do
+            case "$f" in /usr/share/*) rm -f -- "$f" ;; esac
+        done < "$FILE_LIST"
+        rmdir --ignore-fail-on-non-empty /usr/share/doc/breitbandmessung 2>/dev/null || true
+    fi
+    rm -rf -- "$APP_DIR" "$APP_DIR.new" "$APP_DIR.old"
+    rm -rf -- "$STATE_DIR"
+    refresh_desktop_caches
+    log "removed"
+}
+
+# patch_asar ARCHIVE MODULE_DIR REL_FILE PATCH: apply PATCH (paths a/REL_FILE)
+# to MODULE_DIR/REL_FILE inside the asar archive.
+patch_asar() {
+    local asar="$1" mod="$2" rel="$3" patchfile="$SHARE_DIR/$4" work
+    work="$(mktemp -d "$tmp/patch.XXXXXX")"
+    mkdir -p "$work/$(dirname "$rel")"
+    python3 -I "$SHARE_DIR/asar.py" extract "$asar" "$mod/$rel" "$work/$rel"
+    patch -s -d "$work" -p1 --no-backup-if-mismatch < "$patchfile" \
+        || die "$4 does not apply to $mod/$rel in this version of the app"
+    python3 -I "$SHARE_DIR/asar.py" replace "$asar" "$mod/$rel" "$work/$rel"
+}
+
+install_app() {
+    for tool in curl ar tar python3 patch; do
+        command -v "$tool" >/dev/null || die "'$tool' is required"
+    done
+
+    tmp="$(mktemp -d /var/tmp/breitbandmessung.XXXXXX)"
+    trap 'rm -rf "$tmp"' EXIT
+
+    log "downloading $DEB_URL"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$tmp/bbm.deb" "$DEB_URL" \
+        || die "download failed"
+
+    mkdir "$tmp/deb" "$tmp/control" "$tmp/root"
+    (cd "$tmp/deb" && ar x ../bbm.deb) || die "not a valid .deb"
+    [ "$(cat "$tmp/deb/debian-binary" 2>/dev/null)" = "2.0" ] || die "not a valid .deb"
+    tar -xf "$tmp"/deb/control.tar.* -C "$tmp/control" ./control
+    pkg="$(sed -n 's/^Package: *//p' "$tmp/control/control")"
+    arch="$(sed -n 's/^Architecture: *//p' "$tmp/control/control")"
+    version="$(sed -n 's/^Version: *//p' "$tmp/control/control")"
+    [ "$pkg" = breitbandmessung ] || die "unexpected package name '$pkg'"
+    [ "$arch" = amd64 ] || die "unexpected architecture '$arch'"
+    log "got version $version"
+
+    # Only accept the paths the app is known to use.
+    data="$(echo "$tmp"/deb/data.tar.*)"
+    bad="$(tar -tf "$data" | sed 's|^\./||' | grep -vE '^$|^(opt/|opt/Festnetz-Check(/.*)?|usr/|usr/share/|usr/share/(applications|icons|doc)(/.*)?)$' || true)"
+    [ -z "$bad" ] || die "unexpected paths in .deb: $(echo "$bad" | head -3)"
+    tar -tf "$data" | grep -q '\.\./' && die "unexpected paths in .deb"
+    tar -xf "$data" -C "$tmp/root" --no-same-owner
+
+    asar="$tmp/root$APP_DIR/resources/app.asar"
+    log "patching OS check (reporting Ubuntu 24.04)"
+    patch_asar "$asar" /node_modules/bizzby-lsb-release lib/lsb-release.js lsb-release-ubuntu.patch
+    log "patching LAN detection (iproute2 instead of netstat/ifconfig, ignore virtual interfaces)"
+    for mod in /node_modules/network /build/modules/network; do
+        patch_asar "$asar" "$mod" lib/linux.js network-linux-iproute.patch
+    done
+
+    log "installing to $APP_DIR"
+    rm -rf -- "$APP_DIR.new" "$APP_DIR.old"
+    mv "$tmp/root$APP_DIR" "$APP_DIR.new"
+    chown -R root:root "$APP_DIR.new"
+    chmod -R go-w "$APP_DIR.new"
+    [ -d "$APP_DIR" ] && mv "$APP_DIR" "$APP_DIR.old"
+    mv "$APP_DIR.new" "$APP_DIR"
+    rm -rf -- "$APP_DIR.old"
+
+    # Desktop file, icons, changelog: remove the previous set, install the new one.
+    mkdir -p "$STATE_DIR"
+    if [ -f "$FILE_LIST" ]; then
+        while IFS= read -r f; do
+            case "$f" in /usr/share/*) rm -f -- "$f" ;; esac
+        done < "$FILE_LIST"
+    fi
+    (cd "$tmp/root" && find usr -type f) | sed 's|^|/|' > "$FILE_LIST.new"
+    while IFS= read -r f; do
+        install -D -m 0644 -o root -g root "$tmp/root$f" "$f"
+    done < "$FILE_LIST.new"
+    mv "$FILE_LIST.new" "$FILE_LIST"
+    echo "$version" > "$STATE_DIR/version"
+
+    # The rest mirrors the .deb's postinst.
+    if hash update-alternatives 2>/dev/null; then
+        if [ -L /usr/bin/breitbandmessung ] && [ "$(readlink /usr/bin/breitbandmessung)" != /etc/alternatives/breitbandmessung ]; then
+            rm -f /usr/bin/breitbandmessung
+        fi
+        update-alternatives --install /usr/bin/breitbandmessung breitbandmessung "$APP_DIR/breitbandmessung" 100 >/dev/null \
+            || ln -sf "$APP_DIR/breitbandmessung" /usr/bin/breitbandmessung
+    else
+        ln -sf "$APP_DIR/breitbandmessung" /usr/bin/breitbandmessung
+    fi
+
+    # SUID chrome-sandbox only without working user namespaces.
+    if [[ -L /proc/self/ns/user ]] && unshare --user true 2>/dev/null; then
+        chmod 0755 "$APP_DIR/chrome-sandbox"
+    else
+        chmod 4755 "$APP_DIR/chrome-sandbox"
+    fi
+
+    if apparmor_status --enabled >/dev/null 2>&1; then
+        src="$APP_DIR/resources/apparmor-profile"
+        if apparmor_parser --skip-kernel-load --debug "$src" >/dev/null 2>&1; then
+            cp -f "$src" "$APPARMOR_PROFILE"
+            if not_in_chroot && hash apparmor_parser 2>/dev/null; then
+                apparmor_parser --replace --write-cache --skip-read-cache "$APPARMOR_PROFILE" || true
+            fi
+        fi
+    fi
+
+    refresh_desktop_caches
+    log "installed version $version"
+}
+
+case "${1:-}" in
+    "")       install_app ;;
+    --remove) remove_app ;;
+    *)        echo "usage: $0 [--remove]" >&2; exit 2 ;;
+esac

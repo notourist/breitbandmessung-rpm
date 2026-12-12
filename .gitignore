@@ -1,0 +1,4 @@
+# Vendor files must not be committed (unclear license)
+*.deb
+*.rpm
+build/

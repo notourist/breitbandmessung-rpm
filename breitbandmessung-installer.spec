@@ -11,7 +11,7 @@ Version:        1.1
 Release:        1
 Summary:        Downloads and installs the Festnetz-Check (Breitbandmessung) app
 License:        MIT
-URL:            https://breitbandmessung.de/desktop-app
+URL:            https://breitbandmessung.de/festnetz/geschwindigkeit
 Source0:        breitbandmessung-update
 Source1:        asar.py
 Source2:        lsb-release-ubuntu.patch

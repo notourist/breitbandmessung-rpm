@@ -1,6 +1,6 @@
 # breitbandmessung-installer
 
-**Slopped** RPM that installs the [Festnetz-Check](https://breitbandmessung.de/desktop-app)
+**Slopped** RPM that installs the [Festnetz-Check](https://breitbandmessung.de/festnetz/geschwindigkeit)
 desktop app of the Breitbandmessung (zafaco GmbH) on RPM-based distributions
 such as openSUSE or Fedora.
 
